@@ -1,6 +1,67 @@
+incus (6.0.4-2+deb13u8) trixie-security; urgency=high
+
+  * Cherry-pick fixes for the following security issues:
+    - CVE-2026-48749 / GHSA-2q3f-q5pq-g8wv
+    - CVE-2026-48750 / GHSA-73hr-m85f-64v9
+    - CVE-2026-48751 / GHSA-48q5-w887-33wv
+    - CVE-2026-48752 / GHSA-vxp5-584q-c479
+    - CVE-2026-48755 / GHSA-v6mj-8pf4-hhw4
+    - CVE-2026-48756 / GHSA-xhqx-mgh3-3h7q
+    - CVE-2026-48769 / GHSA-f6m5-xw2g-xc4x
+    - CVE-2026-55621 / GHSA-64f3-v33m-w89f
+    - CVE-2026-55622 / GHSA-c9f5-j9c3-mhrg
+
+ -- Mathias Gibbens <gibmat@debian.org>  Thu, 25 Jun 2026 00:53:11 +0000
+
+incus (6.0.4-2+deb13u7) trixie-security; urgency=high
+
+  * Cherry-pick fixes for the following security issues:
+    - CVE-2026-40195 / GHSA-gc7j-g665-rxr9
+    - CVE-2026-40197 / GHSA-r7w7-mmxr-47r9
+    - CVE-2026-40243 / GHSA-c839-4qxr-j4x3
+    - CVE-2026-40251 / GHSA-4m88-wxj4-9qj6
+    - CVE-2026-41647 / GHSA-fwj8-62r8-8p8m
+    - CVE-2026-41648 / GHSA-67wx-r9xr-x75x
+    - CVE-2026-41684 / GHSA-x5r6-jr56-89pv
+    - CVE-2026-41685 / GHSA-98vh-x9cx-9cfp
+
+ -- Mathias Gibbens <gibmat@debian.org>  Fri, 01 May 2026 01:13:25 +0000
+
+incus (6.0.4-2+deb13u6) trixie-security; urgency=high
+
+  * Cherry-pick fixes for the following security issues:
+    - CVE-2026-34178 / GHSA-q96j-3fmm-7fv4
+    - CVE-2026-34179 / GHSA-c3h3-89qf-jqm5
+
+ -- Mathias Gibbens <gibmat@debian.org>  Tue, 14 Apr 2026 16:44:29 +0000
+
+incus (6.0.4-2+deb13u5) trixie-security; urgency=high
+
+  * Cherry-pick fixes for the following security issues:
+    - CVE-2026-28384 / GHSA-4rmf-rcp8-2r9g
+    - CVE-2026-33542 / GHSA-p8mm-23gg-jc9r
+    - CVE-2026-33743 / GHSA-vg76-xmhg-j5x3
+    - CVE-2026-33897 / GHSA-83xr-5xxr-mh92
+
+ -- Mathias Gibbens <gibmat@debian.org>  Tue, 24 Mar 2026 22:18:57 +0000
+
+incus (6.0.4-2+deb13u4) trixie-security; urgency=high
+
+  * Cherry-pick fixes for the following security issues:
+    - CVE-2026-23953 / GHSA-x6jc-phwx-hp32
+    - CVE-2026-23954 / GHSA-7f67-crqm-jgh7
+
+ -- Mathias Gibbens <gibmat@debian.org>  Thu, 22 Jan 2026 04:06:05 +0000
+
+incus (6.0.4-2+deb13u3) trixie; urgency=medium
+
+  * Backport fix for running nested docker in containers (Closes: #1121011)
+
+ -- Mathias Gibbens <gibmat@debian.org>  Sat, 22 Nov 2025 15:21:53 +0000
+
 incus (6.0.4-2+deb13u2) trixie-security; urgency=high
 
-  * Backport upstream fix for GHSA-56mx-8g9f-5crf
+  * Backport upstream fix for CVE-2025-64507 / GHSA-56mx-8g9f-5crf
 
  -- Mathias Gibbens <gibmat@debian.org>  Mon, 10 Nov 2025 13:32:56 +0000
 
