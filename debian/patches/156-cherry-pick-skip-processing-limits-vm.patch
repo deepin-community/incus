@@ -1,0 +1,36 @@
+From 3cee83b1d397ecf7019673e1a9b6b1b0fb20f981 Mon Sep 17 00:00:00 2001
+From: Piotr Resztak <piotr.resztak@futurfusion.io>
+Date: Tue, 22 Jul 2025 10:39:50 +0200
+Subject: [PATCH] incusd/project: Skip processing 'limits.processes' for VM
+ instance types
+
+Signed-off-by: Piotr Resztak <piotr.resztak@futurfusion.io>
+---
+ internal/server/project/permissions.go | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/internal/server/project/permissions.go b/internal/server/project/permissions.go
+index 1ebc54cbc42..48e7fb6f6b4 100644
+--- a/internal/server/project/permissions.go
++++ b/internal/server/project/permissions.go
+@@ -90,6 +90,7 @@ func AllowInstanceCreation(tx *db.ClusterTx, projectName string, req api.Instanc
+ 		Name:        req.Name,
+ 		Project:     projectName,
+ 		InstancePut: req.InstancePut,
++		Type:        string(req.Type),
+ 	})
+ 
+ 	// Special case restriction checks on volatile.* keys.
+@@ -1463,6 +1464,12 @@ func getInstanceLimits(inst api.Instance, keys []string, skipUnset bool) (map[st
+ 				limit += sizeStateLimit
+ 			}
+ 		} else {
++			// Skip processing for 'limits.processes' if the instance type is VM,
++			// as this limit is only applicable to containers.
++			if key == "limits.processes" && inst.Type == instancetype.VM.String() {
++				continue
++			}
++
+ 			value, ok := inst.Config[key]
+ 			if !ok || value == "" {
+ 				if skipUnset {

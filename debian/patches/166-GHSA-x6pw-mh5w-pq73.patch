@@ -1,0 +1,33 @@
+From 196762a4aee0057a88cabfe9e817192c5b189bf5 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20Graber?= <stgraber@stgraber.org>
+Date: Mon, 26 Oct 2026 17:36:23 -0400
+Subject: [PATCH] incusd: Reject null snapshot entries on backup import
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+This addresses GHSA-x6pw-mh5w-pq73 (CVE pending)
+
+Signed-off-by: Stéphane Graber <stgraber@stgraber.org>
+Rebased-by: Mathias Gibbens <gibmat@debian.org>
+---
+ internal/server/backup/backup_config_utils.go | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/internal/server/backup/backup_config_utils.go b/internal/server/backup/backup_config_utils.go
+index 7f6b5b8e32..bea66334c6 100644
+--- a/internal/server/backup/backup_config_utils.go
++++ b/internal/server/backup/backup_config_utils.go
+@@ -191,6 +191,10 @@ func UpdateInstanceConfig(c *db.Cluster, b Info, mountPath string) error {
+ 	}
+ 
+ 	for _, snapshot := range backup.Snapshots {
++		if snapshot == nil {
++			return fmt.Errorf("Bad snapshot definition found in index")
++		}
++
+ 		updateRootDevicePool(snapshot.Devices, pool.Name)
+ 		updateRootDevicePool(snapshot.ExpandedDevices, pool.Name)
+ 	}
+-- 
+2.47.3

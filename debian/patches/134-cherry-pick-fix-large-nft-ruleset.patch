@@ -1,0 +1,29 @@
+From c0b8278d3bf0db1651f3b885d831873275641cdb Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20Graber?= <stgraber@stgraber.org>
+Date: Thu, 21 May 2026 11:52:39 +0000
+Subject: [PATCH] incusd/firewall/nftables: Use terse mode to improve
+ performance
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Closes #3322
+
+Signed-off-by: Stéphane Graber <stgraber@stgraber.org>
+---
+ internal/server/firewall/drivers/drivers_nftables.go | 2 +-
+ 1 file changed, 1 insertions(+), 1 deletions(-)
+
+diff --git a/internal/server/firewall/drivers/drivers_nftables.go b/internal/server/firewall/drivers/drivers_nftables.go
+index 38ec76b806d..37a6a1592ba 100644
+--- a/internal/server/firewall/drivers/drivers_nftables.go
++++ b/internal/server/firewall/drivers/drivers_nftables.go
+@@ -86,7 +86,7 @@ type nftGenericItem struct {
+ // nftParseRuleset parses the ruleset and returns the generic parts as a slice of items.
+ func (d Nftables) nftParseRuleset() ([]nftGenericItem, error) {
+ 	// Dump ruleset as JSON. Use -nn flags to avoid doing DNS lookups of IPs mentioned in any rules.
+-	cmd := exec.Command("nft", "--json", "-nn", "list", "ruleset")
++	cmd := exec.Command("nft", "--terse", "--json", "-nn", "list", "ruleset")
+ 	stdout, err := cmd.StdoutPipe()
+ 	if err != nil {
+ 		return nil, err

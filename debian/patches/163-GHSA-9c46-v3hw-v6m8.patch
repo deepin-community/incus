@@ -1,0 +1,43 @@
+From 6b40a2e96cd30d0ee06333f16a657ec05faffd44 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20Graber?= <stgraber@stgraber.org>
+Date: Sat, 17 Oct 2026 09:41:24 -0400
+Subject: [PATCH] incusd/instance/lxc: Allocate an idmap when none is set at
+ start
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A rebuild of a never-started unprivileged container deletes
+volatile.idmap.next and volatile.last_state.idmap, and
+volatile.idmap.current is only written on start, so all three are absent.
+The start-time check only reallocated a map when one already existed, so
+the container booted with an identity map, running as privileged.
+
+Allocate a map whenever an unprivileged instance has none.
+
+This addresses GHSA-9c46-v3hw-v6m8 (CVE pending)
+
+Signed-off-by: Stéphane Graber <stgraber@stgraber.org>
+Rebased-by: Mathias Gibbens <gibmat@debian.org>
+---
+ internal/server/instance/drivers/driver_lxc.go | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/internal/server/instance/drivers/driver_lxc.go b/internal/server/instance/drivers/driver_lxc.go
+index 2a8633d085..6bce923e4f 100644
+--- a/internal/server/instance/drivers/driver_lxc.go
++++ b/internal/server/instance/drivers/driver_lxc.go
+@@ -1935,8 +1935,9 @@ func (d *lxc) startCommon() (string, []func() error, error) {
+ 			return "", nil, err
+ 		}
+ 
+-		// Check if we need to change idmap.
+-		if nextMap != nil && d.state.OS.IdmapSet != nil && !d.state.OS.IdmapSet.Includes(nextMap) {
++		// Allocate a map when missing (e.g. after a rebuild of a never-started
++		// instance) or when the current one is outside the host's allowed range.
++		if d.state.OS.IdmapSet != nil && (nextMap == nil || !d.state.OS.IdmapSet.Includes(nextMap)) {
+ 			// Update the idmap.
+ 			idmapSet, base, err := d.findIdmap()
+ 			if err != nil {
+-- 
+2.47.3

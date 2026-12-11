@@ -1,0 +1,221 @@
+From 6cada9f69ff79af01a584ff6d34599d29982bb29 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20Graber?= <stgraber@stgraber.org>
+Date: Tue, 13 Oct 2026 18:42:36 -0400
+Subject: [PATCH] incusd: Only trust the key-proven client certificate
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The HTTPS listener uses tls.RequestClientCert, so the TLS handshake only
+proves possession of the first certificate in the client's chain. The
+authentication and certificate ownership checks looped over the whole
+chain and matched each certificate against the trust store, letting a
+client authenticate as, or take over, any trust entry by appending that
+entry's public certificate to its own chain.
+
+Match only the first peer certificate in every trust-store check.
+
+This addresses GHSA-xg75-xf37-cph9 (CVE pending)
+
+Signed-off-by: Stéphane Graber <stgraber@stgraber.org>
+Rebased-by: Mathias Gibbens <gibmat@debian.org>
+---
+ cmd/incus-agent/server.go                | 10 +++---
+ cmd/incusd/api_vsock.go                  |  4 +--
+ cmd/incusd/certificates.go               | 18 +++-------
+ cmd/incusd/daemon.go                     | 33 +++++++++---------
+ internal/server/cluster/tls.go           | 39 +++++++++++----------
+ 6 files changed, 76 insertions(+), 71 deletions(-)
+
+diff --git a/cmd/incus-agent/server.go b/cmd/incus-agent/server.go
+index 7ee14e3331..44fd7ce392 100644
+--- a/cmd/incus-agent/server.go
++++ b/cmd/incus-agent/server.go
+@@ -111,12 +111,10 @@ func createCmd(restAPI *mux.Router, version string, c APIEndpoint, cert *x509.Ce
+ func authenticate(r *http.Request, cert *x509.Certificate) bool {
+ 	clientCerts := map[string]x509.Certificate{"0": *cert}
+ 
+-	for _, cert := range r.TLS.PeerCertificates {
+-		trusted, _ := localUtil.CheckTrustState(*cert, clientCerts, nil, false)
+-		if trusted {
+-			return true
+-		}
++	if len(r.TLS.PeerCertificates) == 0 {
++		return false
+ 	}
+ 
+-	return false
++	trusted, _ := localUtil.CheckTrustState(*r.TLS.PeerCertificates[0], clientCerts, nil, false)
++	return trusted
+ }
+diff --git a/cmd/incusd/api_vsock.go b/cmd/incusd/api_vsock.go
+index 110d6a1090..9fcdb365e0 100644
+--- a/cmd/incusd/api_vsock.go
++++ b/cmd/incusd/api_vsock.go
+@@ -45,8 +45,8 @@ func authenticateAgentCert(s *state.State, r *http.Request) (bool, instance.Inst
+ 
+ 	agentCert := inst.(instance.VM).AgentCertificate()
+ 
+-	for _, cert := range r.TLS.PeerCertificates {
+-		trusted, _ = localUtil.CheckTrustState(*cert, map[string]x509.Certificate{"0": *agentCert}, nil, false)
++	if len(r.TLS.PeerCertificates) > 0 {
++		trusted, _ = localUtil.CheckTrustState(*r.TLS.PeerCertificates[0], map[string]x509.Certificate{"0": *agentCert}, nil, false)
+ 		if trusted {
+ 			return true, inst, nil
+ 		}
+diff --git a/cmd/incusd/certificates.go b/cmd/incusd/certificates.go
+index 354835fe84..6ece897b39 100644
+--- a/cmd/incusd/certificates.go
++++ b/cmd/incusd/certificates.go
+@@ -724,7 +724,7 @@ func certificatesPost(d *Daemon, r *http.Request) response.Response {
+ 			return response.BadRequest(fmt.Errorf("No client certificate provided"))
+ 		}
+ 
+-		cert = r.TLS.PeerCertificates[len(r.TLS.PeerCertificates)-1]
++		cert = r.TLS.PeerCertificates[0]
+ 	} else {
+ 		return response.BadRequest(fmt.Errorf("Can't use TLS data on non-TLS link"))
+ 	}
+@@ -1088,12 +1088,8 @@ func doCertificateUpdate(d *Daemon, dbInfo api.Certificate, req api.CertificateP
+ 				}
+ 
+ 				trusted := false
+-				for _, i := range r.TLS.PeerCertificates {
+-					trusted, _ = localUtil.CheckTrustState(*i, trustedCerts, s.Endpoints.NetworkCert(), false)
+-
+-					if trusted {
+-						break
+-					}
++				if len(r.TLS.PeerCertificates) > 0 {
++					trusted, _ = localUtil.CheckTrustState(*r.TLS.PeerCertificates[0], trustedCerts, s.Endpoints.NetworkCert(), false)
+ 				}
+ 
+ 				if !trusted {
+@@ -1221,12 +1217,8 @@ func certificateDelete(d *Daemon, r *http.Request) response.Response {
+ 			}
+ 
+ 			trusted := false
+-			for _, i := range r.TLS.PeerCertificates {
+-				trusted, _ = localUtil.CheckTrustState(*i, trustedCerts, s.Endpoints.NetworkCert(), false)
+-
+-				if trusted {
+-					break
+-				}
++			if len(r.TLS.PeerCertificates) > 0 {
++				trusted, _ = localUtil.CheckTrustState(*r.TLS.PeerCertificates[0], trustedCerts, s.Endpoints.NetworkCert(), false)
+ 			}
+ 
+ 			if !trusted {
+diff --git a/cmd/incusd/daemon.go b/cmd/incusd/daemon.go
+index d481ca161e..4c595c7cf6 100644
+--- a/cmd/incusd/daemon.go
++++ b/cmd/incusd/daemon.go
+@@ -488,13 +488,18 @@ func (d *Daemon) Authenticate(w http.ResponseWriter, r *http.Request) (bool, str
+ 		return false, "", "", err
+ 	}
+ 
++	// The TLS listener only proves possession of the first peer certificate's key, so the rest of
++	// the presented chain is attacker-controlled and must never be matched against the trust store.
++	var peerCert *x509.Certificate
++	if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
++		peerCert = r.TLS.PeerCertificates[0]
++	}
++
+ 	// Allow internal cluster traffic by checking against the trusted certfificates.
+-	if r.TLS != nil {
+-		for _, i := range r.TLS.PeerCertificates {
+-			trusted, fingerprint := localUtil.CheckTrustState(*i, trustedCerts[certificate.TypeServer], d.endpoints.NetworkCert(), false)
+-			if trusted {
+-				return true, fingerprint, "cluster", nil
+-			}
++	if peerCert != nil {
++		trusted, fingerprint := localUtil.CheckTrustState(*peerCert, trustedCerts[certificate.TypeServer], d.endpoints.NetworkCert(), false)
++		if trusted {
++			return true, fingerprint, "cluster", nil
+ 		}
+ 	}
+ 
+@@ -560,18 +565,21 @@ func (d *Daemon) Authenticate(w http.ResponseWriter, r *http.Request) (bool, str
+ 	}
+ 
+ 	// Validate metrics TLS certificates.
+-	if r.URL.Path == "/1.0/metrics" {
+-		for _, i := range r.TLS.PeerCertificates {
+-			trusted, username := localUtil.CheckTrustState(*i, trustedCerts[certificate.TypeMetrics], d.endpoints.NetworkCert(), trustCACertificates)
+-			if trusted {
+-				return true, username, api.AuthenticationMethodTLS, nil
+-			}
++	if r.URL.Path == "/1.0/metrics" && peerCert != nil {
++		trusted, username := localUtil.CheckTrustState(*peerCert, trustedCerts[certificate.TypeMetrics], d.endpoints.NetworkCert(), trustCACertificates)
++		if trusted {
++			return true, username, api.AuthenticationMethodTLS, nil
++		}
++
++		trusted, username = localUtil.CheckTrustStateIssuer(r.TLS.PeerCertificates, trustedCerts[certificate.TypeMetrics], d.endpoints.NetworkCert())
++		if trusted {
++			return true, username, api.AuthenticationMethodTLS, nil
+ 		}
+ 	}
+ 
+ 	// Validate regular TLS certificates.
+-	for _, i := range r.TLS.PeerCertificates {
+-		trusted, username := localUtil.CheckTrustState(*i, trustedCerts[certificate.TypeClient], d.endpoints.NetworkCert(), trustCACertificates)
++	if peerCert != nil {
++		trusted, username := localUtil.CheckTrustState(*peerCert, trustedCerts[certificate.TypeClient], d.endpoints.NetworkCert(), trustCACertificates)
+ 		if trusted {
+ 			return true, username, api.AuthenticationMethodTLS, nil
+ 		}
+diff --git a/internal/server/cluster/tls.go b/internal/server/cluster/tls.go
+index 2e31752b8f..a58aa39276 100644
+--- a/internal/server/cluster/tls.go
++++ b/internal/server/cluster/tls.go
+@@ -66,25 +66,30 @@ func tlsCheckCert(r *http.Request, networkCert *localtls.CertInfo, serverCert *l
+ 		return false
+ 	}
+ 
+-	for _, i := range r.TLS.PeerCertificates {
+-		// Trust our own server certificate. This allows Dqlite to start with a connection back to this
+-		// member before the database is available. It also allows us to switch the server certificate to
+-		// the network certificate during cluster upgrade to per-server certificates, and it be trusted.
+-		trustedServerCert, _ := x509.ParseCertificate(serverCert.KeyPair().Certificate[0])
+-		trusted, _ := localUtil.CheckTrustState(*i, map[string]x509.Certificate{serverCert.Fingerprint(): *trustedServerCert}, networkCert, false)
+-		if trusted {
+-			return true
+-		}
+-
+-		// Check the trusted server certificates list provided.
+-		trusted, _ = localUtil.CheckTrustState(*i, trustedCerts[certificate.TypeServer], networkCert, false)
+-		if trusted {
+-			return true
+-		}
+-
+-		logger.Errorf("Invalid client certificate %v (%v) from %v", i.Subject, localtls.CertFingerprint(i), r.RemoteAddr)
++	if len(r.TLS.PeerCertificates) == 0 {
++		return false
++	}
++
++	// Only the first peer certificate is proven by the TLS handshake; ignore the rest of the chain.
++	peerCert := r.TLS.PeerCertificates[0]
++
++	// Trust our own server certificate. This allows Cowsql to start with a connection back to this
++	// member before the database is available. It also allows us to switch the server certificate to
++	// the network certificate during cluster upgrade to per-server certificates, and it be trusted.
++	trustedServerCert, _ := x509.ParseCertificate(serverCert.KeyPair().Certificate[0])
++	trusted, _ := localUtil.CheckTrustState(*peerCert, map[string]x509.Certificate{serverCert.Fingerprint(): *trustedServerCert}, networkCert, false)
++	if trusted {
++		return true
+ 	}
+ 
++	// Check the trusted server certificates list provided.
++	trusted, _ = localUtil.CheckTrustState(*peerCert, trustedCerts[certificate.TypeServer], networkCert, false)
++	if trusted {
++		return true
++	}
++
++	logger.Errorf("Invalid client certificate %v (%v) from %v", peerCert.Subject, localtls.CertFingerprint(peerCert), r.RemoteAddr)
++
+ 	return false
+ }
+ 
+-- 
+2.47.3

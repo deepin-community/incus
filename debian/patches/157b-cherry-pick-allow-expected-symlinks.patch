@@ -1,0 +1,41 @@
+From 1d5bd3846240e60c244c072cc7dec4e9ea9be2ae Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20Graber?= <stgraber@stgraber.org>
+Date: Fri, 24 Jul 2026 21:59:18 -0400
+Subject: [PATCH] incusd/storage: Allow expected symlinks in instance metadata
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Signed-off-by: Stéphane Graber <stgraber@stgraber.org>
+---
+ internal/server/storage/backend.go | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/internal/server/storage/backend.go b/internal/server/storage/backend.go
+index 9fb2e2cfb2e..7d23bd9eed2 100644
+--- a/internal/server/storage/backend.go
++++ b/internal/server/storage/backend.go
+@@ -747,6 +747,23 @@ func stripMetadataLinks(instPath string) ([]string, error) {
+ 		}
+ 
+ 		if d.Type()&fs.ModeSymlink != 0 {
++			relPath, err := filepath.Rel(instPath, path)
++			if err != nil {
++				return err
++			}
++
++			// Allow the links Incus itself maintains.
++			if relPath == "qemu.nvram" || relPath == "config/lxd-agent" {
++				target, err := os.Readlink(path)
++				if err != nil {
++					return err
++				}
++
++				if !strings.Contains(target, "/") && target != "." && target != ".." {
++					return nil
++				}
++			}
++
+ 			err = os.Remove(path)
+ 			if err != nil {
+ 				return err

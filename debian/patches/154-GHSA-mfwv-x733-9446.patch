@@ -1,0 +1,259 @@
+From ae5f19d75b20bf9287c4911d208b63f4c7d46ccd Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20Graber?= <stgraber@stgraber.org>
+Date: Sat, 12 Sep 2026 22:18:58 -0400
+Subject: [PATCH] incusd/operations: Check project access on operation get and
+ wait
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The single operation GET and wait endpoints rendered any operation to
+any trusted client, regardless of the project it belongs to. Apply the
+same can_view_operations check as the operation listing. Waiting with a
+valid operation secret is unchanged so untrusted remote servers can still
+follow operations they were handed.
+
+This addresses GHSA-mfwv-x733-9446 (CVE pending)
+
+Signed-off-by: Stéphane Graber <stgraber@stgraber.org>
+Rebased-by: Mathias Gibbens <gibmat@debian.org>
+---
+ cmd/incusd/operations.go | 115 +++++++++++++++++++++++++++++----------
+ 1 file changed, 87 insertions(+), 28 deletions(-)
+
+diff --git a/cmd/incusd/operations.go b/cmd/incusd/operations.go
+index e6e5afb693..2c96549c22 100644
+--- a/cmd/incusd/operations.go
++++ b/cmd/incusd/operations.go
+@@ -132,6 +132,75 @@ func waitForOperations(ctx context.Context, clusterDB *db.Cluster, consoleShutdo
+ 
+ // API functions
+ 
++// operationCheckPermission checks the caller against the permission the
++// operation requires on each of its resources.
++func operationCheckPermission(s *state.State, r *http.Request, op *operations.Operation) error {
++	objectType, entitlement := op.Permission()
++	if objectType == "" {
++		return api.StatusErrorf(http.StatusForbidden, "Operation has no associated permission")
++	}
++
++	projectName := op.Project()
++	if projectName == "" {
++		projectName = api.ProjectDefaultName
++	}
++
++	for _, v := range op.Resources() {
++		for _, u := range v {
++			// When dealing with specific objects, get the arguments from the URL.
++			var pathArgs []string
++
++			if objectType != auth.ObjectTypeProject {
++				var err error
++
++				_, _, _, pathArgs, err = dbCluster.URLToEntityType(u.String())
++				if err != nil {
++					return fmt.Errorf("Unable to parse operation resource URL: %w", err)
++				}
++			}
++
++			// Check that the access is allowed.
++			object, err := auth.NewObject(objectType, projectName, pathArgs...)
++			if err != nil {
++				return fmt.Errorf("Unable to create authorization object for operation: %w", err)
++			}
++
++			err = s.Authorizer.CheckPermission(r.Context(), r, object, entitlement)
++			if err != nil {
++				return err
++			}
++		}
++	}
++
++	return nil
++}
++
++// operationCheckViewAccess allows viewing an operation to callers with
++// can_view_operations on its project or with the permission the operation
++// itself requires, so that users scoped to a single resource can follow
++// their own operations.
++func operationCheckViewAccess(s *state.State, r *http.Request, op *operations.Operation) error {
++	projectName := op.Project()
++	if projectName == "" {
++		projectName = api.ProjectDefaultName
++	}
++
++	err := s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectProject(projectName), auth.EntitlementCanViewOperations)
++	if err == nil {
++		return nil
++	}
++
++	if !api.StatusErrorCheck(err, http.StatusForbidden) {
++		return err
++	}
++
++	if operationCheckPermission(s, r, op) != nil {
++		return err
++	}
++
++	return nil
++}
++
+ // swagger:operation GET /1.0/operations/{id} operations operation_get
+ //
+ //	Get the operation state
+@@ -191,6 +260,11 @@ func operationGet(d *Daemon, r *http.Request) response.Response {
+ 	// First check if the query is for a local operation from this node
+ 	op, err := operations.OperationGetInternal(id)
+ 	if err == nil {
++		err = operationCheckViewAccess(s, r, op)
++		if err != nil {
++			return response.SmartError(err)
++		}
++
+ 		_, body, err = op.Render()
+ 		if err != nil {
+ 			return response.SmartError(err)
+@@ -277,33 +351,11 @@ func operationDelete(d *Daemon, r *http.Request) response.Response {
+ 			projectName = api.ProjectDefaultName
+ 		}
+ 
+-		objectType, entitlement := op.Permission()
++		objectType, _ := op.Permission()
+ 		if objectType != "" {
+-			for _, v := range op.Resources() {
+-				for _, u := range v {
+-					// When dealing with specific objects, get the arguments from the URL.
+-					var pathArgs []string
+-
+-					if objectType != auth.ObjectTypeProject {
+-						var err error
+-
+-						_, _, _, pathArgs, err = dbCluster.URLToEntityType(u.String())
+-						if err != nil {
+-							return response.InternalError(fmt.Errorf("Unable to parse operation resource URL: %w", err))
+-						}
+-					}
+-
+-					// Check that the access is allowed.
+-					object, err := auth.NewObject(objectType, projectName, pathArgs...)
+-					if err != nil {
+-						return response.InternalError(fmt.Errorf("Unable to create authorization object for operation: %w", err))
+-					}
+-
+-					err = s.Authorizer.CheckPermission(r.Context(), r, object, entitlement)
+-					if err != nil {
+-						return response.SmartError(err)
+-					}
+-				}
++			err = operationCheckPermission(s, r, op)
++			if err != nil {
++				return response.SmartError(err)
+ 			}
+ 		}
+ 
+@@ -991,8 +1043,15 @@ func operationWaitGet(d *Daemon, r *http.Request) response.Response {
+ 	// First check if the query is for a local operation from this node
+ 	op, err := operations.OperationGetInternal(id)
+ 	if err == nil {
+-		if secret != "" && op.Metadata()["secret"] != secret {
+-			return response.Forbidden(nil)
++		if secret != "" {
++			if op.Metadata()["secret"] != secret {
++				return response.Forbidden(nil)
++			}
++		} else {
++			err = operationCheckViewAccess(s, r, op)
++			if err != nil {
++				return response.SmartError(err)
++			}
+ 		}
+ 
+ 		var ctx context.Context
+
+From c11b924ddda29fda6835bdf975d7e804974296eb Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20Graber?= <stgraber@stgraber.org>
+Date: Sat, 12 Sep 2026 22:54:05 -0400
+Subject: [PATCH] incusd/operations: Hide access token operations from
+ non-admins
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Certificate add and cluster join token operations carry the token secret
+in their metadata and live in the default project, so any client with
+operation access to that project could read them. Limit them to callers
+allowed to create such tokens.
+
+Signed-off-by: Stéphane Graber <stgraber@stgraber.org>
+Rebased-by: Mathias Gibbens <gibmat@debian.org>
+---
+ cmd/incusd/operations.go | 28 +++++++++++++++++++++++++++-
+ 1 file changed, 27 insertions(+), 1 deletion(-)
+
+diff --git a/cmd/incusd/operations.go b/cmd/incusd/operations.go
+index ac0d2c6d5b..fd55860d34 100644
+--- a/cmd/incusd/operations.go
++++ b/cmd/incusd/operations.go
+@@ -132,6 +132,19 @@ func waitForOperations(ctx context.Context, clusterDB *db.Cluster, consoleShutdo
+ 
+ // API functions
+ 
++// operationCheckTokenAccess restricts operations carrying server access
++// tokens to callers allowed to create those tokens.
++func operationCheckTokenAccess(s *state.State, r *http.Request, op *operations.Operation) error {
++	switch op.Type() {
++	case operationtype.CertificateAddToken:
++		return s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectServer(), auth.EntitlementCanCreateCertificates)
++	case operationtype.ClusterJoinToken:
++		return s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectServer(), auth.EntitlementCanEdit)
++	}
++
++	return nil
++}
++
+ // operationCheckPermission checks the caller against the permission the
+ // operation requires on each of its resources.
+ func operationCheckPermission(s *state.State, r *http.Request, op *operations.Operation) error {
+@@ -180,12 +193,17 @@ func operationCheckPermission(s *state.State, r *http.Request, op *operations.Op
+ // itself requires, so that users scoped to a single resource can follow
+ // their own operations.
+ func operationCheckViewAccess(s *state.State, r *http.Request, op *operations.Operation) error {
++	err := operationCheckTokenAccess(s, r, op)
++	if err != nil {
++		return err
++	}
++
+ 	projectName := op.Project()
+ 	if projectName == "" {
+ 		projectName = api.ProjectDefaultName
+ 	}
+ 
+-	err := s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectProject(projectName), auth.EntitlementCanViewOperations)
++	err = s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectProject(projectName), auth.EntitlementCanViewOperations)
+ 	if err == nil {
+ 		return nil
+ 	}
+@@ -589,6 +607,10 @@ func operationsGet(d *Daemon, r *http.Request) response.Response {
+ 				continue
+ 			}
+ 
++			if operationCheckTokenAccess(s, r, v) != nil {
++				continue
++			}
++
+ 			status := strings.ToLower(v.Status().String())
+ 			_, ok := body[status]
+ 			if !ok {
+@@ -617,6 +639,10 @@ func operationsGet(d *Daemon, r *http.Request) response.Response {
+ 				continue
+ 			}
+ 
++			if operationCheckTokenAccess(s, r, v) != nil {
++				continue
++			}
++
+ 			status := strings.ToLower(v.Status().String())
+ 			_, ok := body[status]
+ 			if !ok {
+--
+2.47.3

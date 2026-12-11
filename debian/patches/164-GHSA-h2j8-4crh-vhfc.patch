@@ -1,0 +1,107 @@
+From d5dbfda22467f11ef636e69f7127a997716e568d Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20Graber?= <stgraber@stgraber.org>
+Date: Fri, 16 Oct 2026 02:36:23 -0400
+Subject: [PATCH] incusd/operations: Keep websocket secrets out of events and
+ queries
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Migration operations embed their per-connection websocket secrets in the
+operation metadata, which was broadcast to every event listener and
+returned by operation queries. Unlike exec and console, the migration
+websocket authorizes on the secret alone, so a project event viewer could
+read the secret and hijack an in-flight migration's data channels.
+
+Return the connection secrets only in the synchronous create response and
+strip them from every other render.
+
+This addresses GHSA-h2j8-4crh-vhfc (CVE pending)
+
+Signed-off-by: Stéphane Graber <stgraber@stgraber.org>
+Rebased-by: Mathias Gibbens <gibmat@debian.org>
+---
+ internal/server/operations/operations.go | 19 +++++++++++++++++++
+ internal/server/operations/response.go   |  3 ++-
+ 2 files changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/internal/server/operations/operations.go b/internal/server/operations/operations.go
+index 025d420931..3a6fd4a844 100644
+--- a/internal/server/operations/operations.go
++++ b/internal/server/operations/operations.go
+@@ -3,6 +3,7 @@ package operations
+ import (
+ 	"context"
+ 	"fmt"
++	"maps"
+ 	"net/http"
+ 	"sync"
+ 	"time"
+@@ -468,7 +469,19 @@ func (op *Operation) mayCancel() bool {
+ 
+ // Render renders the operation structure.
+ // Returns URL of operation and operation info.
++// connectSecretKeys are the websocket operation metadata keys holding per-connection
++// secrets. They're returned to the operation's creator in the synchronous create
++// response but stripped from every other render, so they're never broadcast on the
++// event stream or exposed through operation queries.
++var connectSecretKeys = []string{api.SecretNameControl, api.SecretNameFilesystem, "fds"}
++
++// Render renders the operation for events and API queries, with any websocket
++// connection secrets removed.
+ func (op *Operation) Render() (string, *api.Operation, error) {
++	return op.render(false)
++}
++
++func (op *Operation) render(connectSecrets bool) (string, *api.Operation, error) {
+ 	// Setup the resource URLs
+ 	renderedResources := make(map[string][]string)
+ 	resources := op.resources
+@@ -486,9 +499,20 @@ func (op *Operation) Render() (string, *api.Operation, error) {
+ 		renderedResources = tmpResources
+ 	}
+ 
+-	// Local server name
+-
+ 	op.lock.Lock()
++
++	// Make a read-only copy of the metadata to avoid concurrent reads/writes.
++	metadata := map[string]any{}
++	maps.Copy(metadata, op.metadata)
++
++	// Keep websocket connection secrets out of every render but the create response.
++	if !connectSecrets && op.class == OperationClassWebsocket {
++		for _, key := range connectSecretKeys {
++			delete(metadata, key)
++		}
++	}
++
++	// Put together the response struct.
+ 	retOp := &api.Operation{
+ 		ID:          op.id,
+ 		Class:       op.class.String(),
+@@ -498,7 +522,7 @@ func (op *Operation) Render() (string, *api.Operation, error) {
+ 		Status:      op.status.String(),
+ 		StatusCode:  op.status,
+ 		Resources:   renderedResources,
+-		Metadata:    op.metadata,
++		Metadata:    metadata,
+ 		MayCancel:   op.mayCancel(),
+ 	}
+ 
+diff --git a/internal/server/operations/response.go b/internal/server/operations/response.go
+index c4d70a489f..ed9fc92e4d 100644
+--- a/internal/server/operations/response.go
++++ b/internal/server/operations/response.go
+@@ -27,7 +27,8 @@ func (r *operationResponse) Render(w http.ResponseWriter) error {
+ 		return err
+ 	}
+ 
+-	url, md, err := r.op.Render()
++	// The create response is the one-time delivery of websocket secrets to the creator.
++	url, md, err := r.op.render(true)
+ 	if err != nil {
+ 		return err
+ 	}
+-- 
+2.47.3

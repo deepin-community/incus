@@ -1,0 +1,106 @@
+From 79486d4213150b4206f2d48257a75ddba77a33a9 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20Graber?= <stgraber@stgraber.org>
+Date: Wed, 30 Sep 2026 10:07:08 -0400
+Subject: [PATCH] incusd/operations: Protect token operations from events and
+ cancellation
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Token operations are only readable by clients allowed to create the
+matching token, but their events, including the secret, were sent to
+any client able to view events in the default project. Such a client
+could then reconstruct a certificate token and enroll an unrestricted
+certificate.
+
+Cancelling an operation also skipped all checks when the operation type
+has no associated permission, which includes token operations, so any
+authenticated client could cancel them by UUID.
+
+Keep the metadata of token operations out of the event stream and
+check access before cancelling an operation. Operations without a
+specific permission can be cancelled by their requestor or by clients
+able to edit the project.
+
+This addresses GHSA-cwg9-8mc4-hf7j (CVE pending)
+
+Signed-off-by: Stéphane Graber <stgraber@stgraber.org>
+---
+ cmd/incusd/operations.go            | 34 ++++++++++++++++++++++++-----
+ internal/server/operations/linux.go | 10 +++++++++
+ 2 files changed, 38 insertions(+), 6 deletions(-)
+
+diff --git a/cmd/incusd/operations.go b/cmd/incusd/operations.go
+index ded558ce82..c3af507348 100644
+--- a/cmd/incusd/operations.go
++++ b/cmd/incusd/operations.go
+@@ -190,6 +190,31 @@ func operationCheckPermission(s *state.State, r *http.Request, op *operations.Op
+ 	return nil
+ }
+ 
++// operationCheckCancelAccess checks whether the requestor may cancel the operation.
++func operationCheckCancelAccess(s *state.State, r *http.Request, op *operations.Operation) error {
++	err := operationCheckTokenAccess(s, r, op)
++	if err != nil {
++		return err
++	}
++
++	objectType, _ := op.Permission()
++	if objectType != "" {
++		return operationCheckPermission(s, r, op)
++	}
++
++	// Operations without a specific permission can be cancelled by their requestor.
++	if op.IsSameRequestor(r) {
++		return nil
++	}
++
++	projectName := op.Project()
++	if projectName == "" {
++		projectName = api.ProjectDefaultName
++	}
++
++	return s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectProject(projectName), auth.EntitlementCanEdit)
++}
++
+ // operationCheckViewAccess allows viewing an operation to callers with
+ // can_view_operations on its project or with the permission the operation
+ // itself requires, so that users scoped to a single resource can follow
+@@ -371,12 +396,9 @@ func operationDelete(d *Daemon, r *http.Request) response.Response {
+ 			projectName = api.ProjectDefaultName
+ 		}
+ 
+-		objectType, _ := op.Permission()
+-		if objectType != "" {
+-			err = operationCheckPermission(s, r, op)
+-			if err != nil {
+-				return response.SmartError(err)
+-			}
++		err = operationCheckCancelAccess(s, r, op)
++		if err != nil {
++			return response.SmartError(err)
+ 		}
+ 
+ 		_, err = op.Cancel()
+diff --git a/internal/server/operations/linux.go b/internal/server/operations/linux.go
+index 4eec43bee1..9c489e7d91 100644
+--- a/internal/server/operations/linux.go
++++ b/internal/server/operations/linux.go
+@@ -60,5 +60,15 @@ func (op *Operation) sendEvent(eventMessage any) {
+ 		return
+ 	}
+ 
++	// Token operations carry a secret in their metadata, keep it out of the event stream.
++	if op.class == OperationClassToken {
++		apiOp, ok := eventMessage.(*api.Operation)
++		if ok {
++			opCopy := *apiOp
++			opCopy.Metadata = nil
++			eventMessage = &opCopy
++		}
++	}
++
+ 	_ = op.events.Send(op.projectName, api.EventTypeOperation, eventMessage)
+ }
+-- 
+2.47.3

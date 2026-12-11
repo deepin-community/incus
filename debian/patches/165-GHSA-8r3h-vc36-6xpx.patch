@@ -1,0 +1,138 @@
+From 6d56f5566324337713f14fbe85beba13c39a64eb Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20Graber?= <stgraber@stgraber.org>
+Date: Wed, 30 Sep 2026 09:56:49 -0400
+Subject: [PATCH] incusd/auth/tls: Restrict inherited reads to the
+ certificate's projects
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Restricted certificates get read-only access to resources in the
+default project so that projects without a feature enabled can use the
+inherited resources. That access was granted regardless of the project
+being accessed, so a restricted client could read profiles, images,
+volumes, buckets, networks, zones and their backups in the default
+project by requesting it directly.
+
+Only allow inherited reads when the request is made through a project
+the certificate is trusted for. Additionally hide network zone peer
+keys from clients who can't edit the zone, as is done for networks.
+
+This addresses GHSA-8r3h-vc36-6xpx (CVE pending)
+
+Signed-off-by: Stéphane Graber <stgraber@stgraber.org>
+Rebased-by: Mathias Gibbens <gibmat@debian.org>
+---
+ cmd/incusd/network_zones.go          | 29 ++++++++++++++++++++++++++++
+ cmd/incusd/storage_buckets_backup.go |  2 +-
+ cmd/incusd/storage_volumes_backup.go |  2 +-
+ internal/server/auth/driver_tls.go   |  4 ++--
+ 4 files changed, 33 insertions(+), 4 deletions(-)
+
+diff --git a/cmd/incusd/network_zones.go b/cmd/incusd/network_zones.go
+index 31de927a9f..57645cba85 100644
+--- a/cmd/incusd/network_zones.go
++++ b/cmd/incusd/network_zones.go
+@@ -6,6 +6,7 @@ import (
+ 	"fmt"
+ 	"net/http"
+ 	"net/url"
++	"strings"
+ 
+ 	"github.com/gorilla/mux"
+ 
+@@ -209,6 +210,11 @@ func networkZonesGet(d *Daemon, r *http.Request) response.Response {
+ 		return response.InternalError(err)
+ 	}
+ 
++	userCanEdit, err := s.Authorizer.GetPermissionChecker(r.Context(), r, auth.EntitlementCanEdit, auth.ObjectTypeNetworkZone)
++	if err != nil {
++		return response.InternalError(err)
++	}
++
+ 	linkResults := make([]string, 0)
+ 	fullResults := make([]api.NetworkZone, 0)
+ 	for zoneName, projectName := range zoneNamesMap {
+@@ -226,6 +232,10 @@ func networkZonesGet(d *Daemon, r *http.Request) response.Response {
+ 			netzoneInfo.UsedBy, _ = netzone.UsedBy() // Ignore errors in UsedBy, will return nil.
+ 			netzoneInfo.Project = projectName
+ 
++			if !userCanEdit(auth.ObjectNetworkZone(projectName, zoneName)) {
++				networkZoneStripSecrets(netzoneInfo)
++			}
++
+ 			if clauses != nil && len(clauses.Clauses) > 0 {
+ 				match, err := filter.Match(*netzoneInfo, *clauses)
+ 				if err != nil {
+@@ -452,9 +462,28 @@ func networkZoneGet(d *Daemon, r *http.Request) response.Response {
+ 		return response.SmartError(err)
+ 	}
+ 
++	// Only editors get to see the peer keys.
++	err = s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectNetworkZone(projectName, zoneName), auth.EntitlementCanEdit)
++	if err != nil {
++		if !api.StatusErrorCheck(err, http.StatusForbidden) {
++			return response.SmartError(err)
++		}
++
++		networkZoneStripSecrets(info)
++	}
++
+ 	return response.SyncResponseETag(true, info, netzone.Etag())
+ }
+ 
++// networkZoneStripSecrets removes the peer keys from the zone config.
++func networkZoneStripSecrets(info *api.NetworkZone) {
++	for key := range info.Config {
++		if strings.HasPrefix(key, "peers.") && strings.HasSuffix(key, ".key") {
++			delete(info.Config, key)
++		}
++	}
++}
++
+ // swagger:operation PATCH /1.0/network-zones/{zone} network-zones network_zone_patch
+ //
+ //  Partially update the network zone
+diff --git a/cmd/incusd/storage_buckets_backup.go b/cmd/incusd/storage_buckets_backup.go
+index bc81037bc5..1f6cc00929 100644
+--- a/cmd/incusd/storage_buckets_backup.go
++++ b/cmd/incusd/storage_buckets_backup.go
+@@ -47,7 +47,7 @@ var storagePoolBucketBackupCmd = APIEndpoint{
+ var storagePoolBucketBackupsExportCmd = APIEndpoint{
+ 	Path: "storage-pools/{poolName}/buckets/{bucketName}/backups/{backupName}/export",
+ 
+-	Get: APIEndpointAction{Handler: storagePoolBucketBackupExportGet, AccessHandler: allowPermission(auth.ObjectTypeStorageBucket, auth.EntitlementCanView, "poolName", "bucketName", "location")},
++	Get: APIEndpointAction{Handler: storagePoolBucketBackupExportGet, AccessHandler: allowPermission(auth.ObjectTypeStorageBucket, auth.EntitlementCanManageBackups, "poolName", "bucketName", "location")},
+ }
+ 
+ // swagger:operation GET /1.0/storage-pools/{poolName}/buckets/{bucketName}/backups storage storage_pool_buckets_backups_get
+diff --git a/cmd/incusd/storage_volumes_backup.go b/cmd/incusd/storage_volumes_backup.go
+index 4efb821a69..8f0ba754db 100644
+--- a/cmd/incusd/storage_volumes_backup.go
++++ b/cmd/incusd/storage_volumes_backup.go
+@@ -49,7 +49,7 @@ var storagePoolVolumeTypeCustomBackupCmd = APIEndpoint{
+ var storagePoolVolumeTypeCustomBackupExportCmd = APIEndpoint{
+ 	Path: "storage-pools/{poolName}/volumes/{type}/{volumeName}/backups/{backupName}/export",
+ 
+-	Get: APIEndpointAction{Handler: storagePoolVolumeTypeCustomBackupExportGet, AccessHandler: allowPermission(auth.ObjectTypeStorageVolume, auth.EntitlementCanView, "poolName", "type", "volumeName", "location")},
++	Get: APIEndpointAction{Handler: storagePoolVolumeTypeCustomBackupExportGet, AccessHandler: allowPermission(auth.ObjectTypeStorageVolume, auth.EntitlementCanManageBackups, "poolName", "type", "volumeName", "location")},
+ }
+ 
+ // swagger:operation GET /1.0/storage-pools/{poolName}/volumes/{type}/{volumeName}/backups storage storage_pool_volumes_type_backups_get
+diff --git a/internal/server/auth/driver_tls.go b/internal/server/auth/driver_tls.go
+index 94b9d9157c..7f5c12d5f9 100644
+--- a/internal/server/auth/driver_tls.go
++++ b/internal/server/auth/driver_tls.go
+@@ -92,8 +92,8 @@ func (t *TLS) CheckPermission(ctx context.Context, r *http.Request, object Objec
+ 		return nil
+ 	}
+ 
+-	// Also allow read-only access to inherited resources.
+-	if object.Project() == api.ProjectDefaultName && entitlement == EntitlementCanView && slices.Contains([]ObjectType{ObjectTypeImage, ObjectTypeProfile, ObjectTypeStorageVolume, ObjectTypeStorageBucket, ObjectTypeNetwork, ObjectTypeNetworkZone}, object.Type()) {
++	// Also allow read-only access to inherited resources, but only when accessed through a project the certificate is trusted for.
++	if object.Project() == api.ProjectDefaultName && entitlement == EntitlementCanView && slices.Contains(projectNames, details.ProjectName) && slices.Contains([]ObjectType{ObjectTypeImage, ObjectTypeProfile, ObjectTypeStorageVolume, ObjectTypeStorageBucket, ObjectTypeNetwork, ObjectTypeNetworkZone}, object.Type()) {
+ 		return nil
+ 	}
+ 
+-- 
+2.47.3
