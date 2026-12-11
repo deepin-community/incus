@@ -1,0 +1,152 @@
+From 3ac4e2a18857581994b46c8fa3e38e288e644910 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20Graber?= <stgraber@stgraber.org>
+Date: Sun, 27 Sep 2026 19:41:14 -0400
+Subject: [PATCH] incusd: Check resource creation against the effective project
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Creation entitlements were checked against the requested project while
+the resource was created in the project it is inherited from. A client
+restricted to a project with a feature disabled could therefore create
+networks, network ACLs, address sets, zones, profiles, custom volumes,
+buckets, images and aliases in the default project.
+
+Resolve the effective project for creation entitlements the same way as
+for existing objects.
+
+This addresses GHSA-5c64-j5m6-8433 (CVE pending)
+
+Signed-off-by: Stéphane Graber <stgraber@stgraber.org>
+Rebased-by: Mathias Gibbens <gibmat@debian.org>
+---
+ cmd/incusd/daemon.go               | 48 ++++++++++++++++++++++++++++--
+ cmd/incusd/images.go               |  8 ++++-
+ internal/server/project/project.go | 20 +++++++++++++
+ 3 files changed, 73 insertions(+), 3 deletions(-)
+
+diff --git a/cmd/incusd/daemon.go b/cmd/incusd/daemon.go
+index 522abe9713..9011ce5020 100644
+--- a/cmd/incusd/daemon.go
++++ b/cmd/incusd/daemon.go
+@@ -310,8 +310,23 @@ func allowPermission(objectType auth.ObjectType, entitlement auth.Entitlement, m
+ 				return projectName
+ 			}
+ 
+-			// Object types that are always addressed in the requested project.
+-			if slices.Contains([]auth.ObjectType{auth.ObjectTypeProject, auth.ObjectTypeInstance}, objectType) {
++			// Instances are always addressed in the requested project.
++			if objectType == auth.ObjectTypeInstance {
++				return projectName
++			}
++
++			// Project entitlements apply to the requested project, except for the creation of
++			// resources which may be inherited from the default project.
++			if objectType == auth.ObjectTypeProject && !slices.Contains([]auth.Entitlement{
++				auth.EntitlementCanCreateImages,
++				auth.EntitlementCanCreateImageAliases,
++				auth.EntitlementCanCreateNetworks,
++				auth.EntitlementCanCreateNetworkACLs,
++				auth.EntitlementCanCreateNetworkZones,
++				auth.EntitlementCanCreateProfiles,
++				auth.EntitlementCanCreateStorageBuckets,
++				auth.EntitlementCanCreateStorageVolumes,
++			}, entitlement) {
+ 				return projectName
+ 			}
+ 
+@@ -334,6 +349,24 @@ func allowPermission(objectType auth.ObjectType, entitlement auth.Entitlement, m
+ 				return projectName
+ 			}
+ 
++			// Resource creation is checked against the project the resource will be created in.
++			if objectType == auth.ObjectTypeProject {
++				switch entitlement {
++				case auth.EntitlementCanCreateImages, auth.EntitlementCanCreateImageAliases:
++					return project.ImageProjectFromRecord(p)
++				case auth.EntitlementCanCreateNetworks, auth.EntitlementCanCreateNetworkACLs:
++					return project.NetworkProjectFromRecord(p)
++				case auth.EntitlementCanCreateNetworkZones:
++					return project.NetworkZoneProjectFromRecord(p)
++				case auth.EntitlementCanCreateProfiles:
++					return project.ProfileProjectFromRecord(p)
++				case auth.EntitlementCanCreateStorageBuckets:
++					return project.StorageBucketProjectFromRecord(p)
++				case auth.EntitlementCanCreateStorageVolumes:
++					return project.StorageVolumeProjectFromRecord(p, db.StoragePoolVolumeTypeCustom)
++				}
++			}
++
+ 			if objectType == auth.ObjectTypeProfile {
+ 				return project.ProfileProjectFromRecord(p)
+ 			} else if objectType == auth.ObjectTypeStorageBucket {
+@@ -417,6 +450,16 @@ func allowPermission(objectType auth.ObjectType, entitlement auth.Entitlement, m
+ 			return response.SmartError(err)
+ 		}
+ 
++		// Objects inherited from another project are served with the requested project's restrictions and
++		// data, so also require access to that project (project endpoints take it from their own path).
++		requestProjectName := request.ProjectParam(r)
++		if objectType != auth.ObjectTypeProject && objectName.Project() != "" && objectName.Project() != requestProjectName {
++			err = s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectProject(requestProjectName), auth.EntitlementCanView)
++			if err != nil {
++				return response.SmartError(err)
++			}
++		}
++
+ 		return response.EmptySyncResponse
+ 	}
+ }
+diff --git a/cmd/incusd/images.go b/cmd/incusd/images.go
+index 3384a8b032..d7714dc93c 100644
+--- a/cmd/incusd/images.go
++++ b/cmd/incusd/images.go
+@@ -1006,8 +1006,14 @@ func imagesPost(d *Daemon, r *http.Request) response.Response {
+ 
+ 	projectName := request.ProjectParam(r)
+ 
++	// Images may be inherited from the default project, check against the effective project.
++	imageProjectName, err := projectutils.ImageProject(r.Context(), s.DB.Cluster, projectName)
++	if err != nil {
++		return response.SmartError(err)
++	}
++
+ 	var userCanCreateImages bool
+-	err := s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectProject(projectName), auth.EntitlementCanCreateImages)
++	err = s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectProject(imageProjectName), auth.EntitlementCanCreateImages)
+ 	if err == nil {
+ 		userCanCreateImages = true
+ 	} else if !api.StatusErrorCheck(err, http.StatusForbidden) {
+diff --git a/internal/server/project/project.go b/internal/server/project/project.go
+index d58f66b327..c91c09353d 100644
+--- a/internal/server/project/project.go
++++ b/internal/server/project/project.go
+@@ -248,6 +248,26 @@ func NetworkIntegrationAllowed(reqProjectConfig map[string]string, integrationNa
+ 	return slices.Contains(allowedRestrictedIntegrations, integrationName)
+ }
+ 
++// ImageProject returns the effective project to use for images based on the requested project.
++func ImageProject(ctx context.Context, c *db.Cluster, projectName string) (string, error) {
++	var p *api.Project
++	err := c.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
++		dbProject, err := cluster.GetProject(ctx, tx.Tx(), projectName)
++		if err != nil {
++			return err
++		}
++
++		p, err = dbProject.ToAPI(ctx, tx.Tx())
++
++		return err
++	})
++	if err != nil {
++		return "", fmt.Errorf("Failed to load project %q: %w", projectName, err)
++	}
++
++	return ImageProjectFromRecord(p), nil
++}
++
+ // ImageProjectFromRecord returns the project name to use for the image based on the supplied project.
+ // If the project supplied has the "features.images" flag enabled then the project name is returned,
+ // otherwise the default project name is returned.
+-- 
+2.47.3

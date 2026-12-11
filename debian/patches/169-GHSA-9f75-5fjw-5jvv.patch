@@ -1,0 +1,52 @@
+From 750b4090c0ecbe7a5729a75c86e06a5a7f21965b Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20Graber?= <stgraber@stgraber.org>
+Date: Fri, 16 Oct 2026 02:25:29 -0400
+Subject: [PATCH] incusd/events: Restrict network-acl events to privileged
+ viewers
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+OVN ACL log events are broadcast with an empty project, so the per-project
+binding and permission checks in the event server are skipped and any
+client with view-events on a single project received every project's ACL
+logs. The project can't be recovered from the raw OVN syslog text, so treat
+network-acl as a privileged event type like logging.
+
+This addresses GHSA-9f75-5fjw-5jvv (CVE pending)
+
+Signed-off-by: Stéphane Graber <stgraber@stgraber.org>
+---
+ cmd/incusd/events.go | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/cmd/incusd/events.go b/cmd/incusd/events.go
+index bf154efed4..b639014c64 100644
+--- a/cmd/incusd/events.go
++++ b/cmd/incusd/events.go
+@@ -23,7 +23,7 @@ import (
+ 
+ var (
+ 	eventTypes           = []string{api.EventTypeLogging, api.EventTypeOperation, api.EventTypeLifecycle, api.EventTypeNetworkACL}
+-	privilegedEventTypes = []string{api.EventTypeLogging}
++	privilegedEventTypes = []string{api.EventTypeLogging, api.EventTypeNetworkACL}
+ )
+ 
+ var eventsCmd = APIEndpoint{
+@@ -103,8 +103,12 @@ func eventsSocket(s *state.State, r *http.Request, w http.ResponseWriter) error
+ 		}
+ 	}
+ 
+-	if slices.Contains(types, api.EventTypeLogging) && !canViewPrivilegedEvents {
+-		return api.StatusErrorf(http.StatusForbidden, "Forbidden")
++	if !canViewPrivilegedEvents {
++		for _, entry := range types {
++			if slices.Contains(privilegedEventTypes, entry) {
++				return api.StatusErrorf(http.StatusForbidden, "Forbidden")
++			}
++		}
+ 	}
+ 
+ 	l := logger.AddContext(logger.Ctx{"remote": r.RemoteAddr})
+-- 
+2.47.3

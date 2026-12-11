@@ -1,0 +1,43 @@
+From 321e4bc3ec2953b3ff31405d439f302b60d6c357 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20Graber?= <stgraber@stgraber.org>
+Date: Tue, 15 Sep 2026 22:25:57 -0400
+Subject: [PATCH] incusd/storage/buckets: Require can_edit to read bucket keys
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Bucket keys carry the S3 secret key, so reading them shouldn't be
+covered by the read-only access restricted clients get to resources in
+the default project.
+
+This addresses GHSA-x8gj-2q73-qr6j (CVE pending)
+
+Signed-off-by: Stéphane Graber <stgraber@stgraber.org>
+---
+ cmd/incusd/storage_buckets.go | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/cmd/incusd/storage_buckets.go b/cmd/incusd/storage_buckets.go
+index 621d1fa073..853c62597d 100644
+--- a/cmd/incusd/storage_buckets.go
++++ b/cmd/incusd/storage_buckets.go
+@@ -53,7 +53,7 @@ var storagePoolBucketCmd = APIEndpoint{
+ var storagePoolBucketKeysCmd = APIEndpoint{
+ 	Path: "storage-pools/{poolName}/buckets/{bucketName}/keys",
+ 
+-	Get:  APIEndpointAction{Handler: storagePoolBucketKeysGet, AccessHandler: allowPermission(auth.ObjectTypeStorageBucket, auth.EntitlementCanView, "poolName", "bucketName", "location")},
++	Get:  APIEndpointAction{Handler: storagePoolBucketKeysGet, AccessHandler: allowPermission(auth.ObjectTypeStorageBucket, auth.EntitlementCanEdit, "poolName", "bucketName", "location")},
+ 	Post: APIEndpointAction{Handler: storagePoolBucketKeysPost, AccessHandler: allowPermission(auth.ObjectTypeStorageBucket, auth.EntitlementCanEdit, "poolName", "bucketName", "location")},
+ }
+ 
+@@ -61,7 +61,7 @@ var storagePoolBucketKeyCmd = APIEndpoint{
+ 	Path: "storage-pools/{poolName}/buckets/{bucketName}/keys/{keyName}",
+ 
+ 	Delete: APIEndpointAction{Handler: storagePoolBucketKeyDelete, AccessHandler: allowPermission(auth.ObjectTypeStorageBucket, auth.EntitlementCanEdit, "poolName", "bucketName", "location")},
+-	Get:    APIEndpointAction{Handler: storagePoolBucketKeyGet, AccessHandler: allowPermission(auth.ObjectTypeStorageBucket, auth.EntitlementCanView, "poolName", "bucketName", "location")},
++	Get:    APIEndpointAction{Handler: storagePoolBucketKeyGet, AccessHandler: allowPermission(auth.ObjectTypeStorageBucket, auth.EntitlementCanEdit, "poolName", "bucketName", "location")},
+ 	Put:    APIEndpointAction{Handler: storagePoolBucketKeyPut, AccessHandler: allowPermission(auth.ObjectTypeStorageBucket, auth.EntitlementCanEdit, "poolName", "bucketName", "location")},
+ }
+ 
+-- 
+2.47.3

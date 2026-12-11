@@ -1,0 +1,120 @@
+From 606fdfed4ea1d9a6be5d6c8a5dd38afabae6dfee Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20Graber?= <stgraber@stgraber.org>
+Date: Fri, 28 Aug 2026 20:59:21 -0400
+Subject: [PATCH] incusd: Don't follow symlinks when receiving migration data
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The migration source controls the rsync and btrfs streams and can plant
+a symlink, such as rootfs pointing at /, then write through it while the
+transfer is still running, before the post-transfer symlink check.
+Bind-mount the receive path with nosymfollow for the duration of the
+receive and refuse a block volume file that was replaced by a symlink.
+
+This addresses GHSA-579w-c4rw-c8q3 (CVE pending)
+
+Signed-off-by: Stéphane Graber <stgraber@stgraber.org>
+Rebased-by: Mathias Gibbens <gibmat@debian.org>
+---
+ internal/linux/filesystem.go                  | 29 +++++++++++++++++++
+ internal/rsync/rsync.go                       |  8 +++++
+ .../storage/drivers/driver_btrfs_utils.go     |  3 +-
+ .../server/storage/drivers/generic_vfs.go     | 12 ++++++++
+ 4 files changed, 51 insertions(+), 1 deletion(-)
+
+diff --git a/internal/linux/filesystem.go b/internal/linux/filesystem.go
+index 5fe2996e13..cfc139bfd4 100644
+--- a/internal/linux/filesystem.go
++++ b/internal/linux/filesystem.go
+@@ -324,3 +324,32 @@ func GetMountinfo(path string) ([]string, error) {
+ 
+ 	return nil, fmt.Errorf("No mountinfo entry found")
+ }
++
++// MountNoSymlinkFollow bind-mounts path over itself with nosymfollow set so that nothing writing
++// under it can be redirected through a symlink. Returns a function undoing the mount.
++func MountNoSymlinkFollow(path string) (func() error, error) {
++	err := unix.Mount(path, path, "", unix.MS_BIND, "")
++	if err != nil {
++		return nil, fmt.Errorf("Failed to bind mount %q: %w", path, err)
++	}
++
++	unmount := func() error {
++		return unix.Unmount(path, 0)
++	}
++
++	fd, err := unix.Open(path, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
++	if err != nil {
++		_ = unmount()
++		return nil, fmt.Errorf("Failed to open %q: %w", path, err)
++	}
++
++	defer func() { _ = unix.Close(fd) }()
++
++	err = unix.MountSetattr(fd, "", unix.AT_EMPTY_PATH, &unix.MountAttr{Attr_set: unix.MOUNT_ATTR_NOSYMFOLLOW})
++	if err != nil {
++		_ = unmount()
++		return nil, fmt.Errorf("Failed to set nosymfollow on %q: %w", path, err)
++	}
++
++	return unmount, nil
++}
+diff --git a/internal/rsync/rsync.go b/internal/rsync/rsync.go
+index 0a6c0bea5f..766a47139b 100644
+--- a/internal/rsync/rsync.go
++++ b/internal/rsync/rsync.go
+@@ -335,6 +335,14 @@ func Recv(path string, conn io.ReadWriteCloser, tracker *ioprogress.ProgressTrac
+ 
+ 	args = append(args, []string{".", path}...)
+ 
++	// Never follow symlinks under the target so the sender can't redirect writes outside of it.
++	unmount, err := linux.MountNoSymlinkFollow(path)
++	if err != nil {
++		return err
++	}
++
++	defer func() { unmount() }()
++
+ 	cmd := exec.Command("rsync", args...)
+ 
+ 	// Call the wrapper if defined.
+diff --git a/internal/server/storage/drivers/driver_btrfs_utils.go b/internal/server/storage/drivers/driver_btrfs_utils.go
+index 56cf1f584f..e85a9dff60 100644
+--- a/internal/server/storage/drivers/driver_btrfs_utils.go
++++ b/internal/server/storage/drivers/driver_btrfs_utils.go
+@@ -622,7 +622,8 @@ func (d *btrfs) receiveSubVolume(r io.Reader, receivePath string, tracker *iopro
+ 		}
+ 	}
+ 
+-	err = subprocess.RunCommandWithFds(context.TODO(), stdin, nil, "btrfs", "receive", "-e", receivePath)
++	// Confine the receiver to the target so the stream can't redirect writes outside of it.
++	err = subprocess.RunCommandWithFds(context.TODO(), stdin, nil, "btrfs", "receive", "--chroot", "-e", receivePath)
+ 	if err != nil {
+ 		return "", err
+ 	}
+diff --git a/internal/server/storage/drivers/generic_vfs.go b/internal/server/storage/drivers/generic_vfs.go
+index dffc3157f7..13e69a65ca 100644
+--- a/internal/server/storage/drivers/generic_vfs.go
++++ b/internal/server/storage/drivers/generic_vfs.go
+@@ -332,6 +332,18 @@ func genericVFSCreateVolumeFromMigration(d Driver, initVolume func(vol Volume) (
+ 			wrapper = localMigration.ProgressTracker(op, "block_progress", volName)
+ 		}
+ 
++		// The filesystem stream may have replaced a block file inside the volume with a symlink.
++		if strings.HasPrefix(path, internalUtil.AddSlash(vol.MountPath())) {
++			fi, err := os.Lstat(path)
++			if err != nil {
++				return err
++			}
++
++			if !fi.Mode().IsRegular() {
++				return fmt.Errorf("Block volume file %q isn't a regular file", path)
++			}
++		}
++
+ 		// Reset the disk.
+ 		err := linux.ClearBlock(path, 0)
+ 		if err != nil {
+--
+2.47.3

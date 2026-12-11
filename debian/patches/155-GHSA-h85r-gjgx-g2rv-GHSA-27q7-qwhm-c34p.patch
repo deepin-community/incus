@@ -1,0 +1,85 @@
+From 94f5dc2932306c28cd825bc96ee926a0fa0c10ef Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20Graber?= <stgraber@stgraber.org>
+Date: Tue, 1 Sep 2026 09:57:38 -0400
+Subject: [PATCH] incusd/storage/drivers: Confine btrfs subvolume paths
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+BTRFSSubVolume.Path from a backup optimized header or a migration
+header was joined to the volume mount path and passed to root-run
+os.Remove/os.Rename/property-set without any containment, letting a
+crafted ../ escape the pool. Validate every path at each decode site.
+
+This addresses GHSA-h85r-gjgx-g2rv and GHSA-27q7-qwhm-c34p (CVEs pending)
+
+Signed-off-by: Stéphane Graber <stgraber@stgraber.org>
+---
+ .../storage/drivers/driver_btrfs_utils.go      | 18 ++++++++++++++++++
+ .../storage/drivers/driver_btrfs_volumes.go    | 10 ++++++++++
+ 2 files changed, 28 insertions(+)
+
+diff --git a/internal/server/storage/drivers/driver_btrfs_utils.go b/internal/server/storage/drivers/driver_btrfs_utils.go
+index 7995f115f32..e00087045a2 100644
+--- a/internal/server/storage/drivers/driver_btrfs_utils.go
++++ b/internal/server/storage/drivers/driver_btrfs_utils.go
+@@ -523,6 +523,19 @@ type BTRFSMetaDataHeader struct {
+ 	Subvolumes []BTRFSSubVolume `json:"subvolumes" yaml:"subvolumes"` // Sub volumes inside the volume (including the top level ones).
+ }
+ 
++// validate ensures every subvolume path stays within the volume once joined to its mount path.
++// It must be called on any header decoded from untrusted input (backup tarballs, migration wire).
++func (h *BTRFSMetaDataHeader) validate() error {
++	for _, subVol := range h.Subvolumes {
++		rel := strings.TrimPrefix(subVol.Path, string(filepath.Separator))
++		if rel != "" && !filepath.IsLocal(rel) {
++			return fmt.Errorf("Invalid subvolume path %q", subVol.Path)
++		}
++	}
++
++	return nil
++}
++
+ // restorationHeader scans the volume and any specified snapshots, returning a header containing subvolume metadata
+ // for use in restoring a volume and its snapshots onto another system. The metadata returned represents how the
+ // subvolumes should be restored, not necessarily how they are on disk now. Most of the time this is the same,
+@@ -598,6 +611,11 @@ func (d *btrfs) loadOptimizedBackupHeader(r io.ReadSeeker, mountPath string, bas
+ 				return nil, fmt.Errorf("Error parsing optimized backup header file: %w", err)
+ 			}
+ 
++			err = header.validate()
++			if err != nil {
++				return nil, err
++			}
++
+ 			cancelFunc()
+ 			return &header, nil
+ 		}
+diff --git a/internal/server/storage/drivers/driver_btrfs_volumes.go b/internal/server/storage/drivers/driver_btrfs_volumes.go
+index f3a571c311a..08a2eb08ccc 100644
+--- a/internal/server/storage/drivers/driver_btrfs_volumes.go
++++ b/internal/server/storage/drivers/driver_btrfs_volumes.go
+@@ -562,6 +562,11 @@ func (d *btrfs) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, v
+ 			return fmt.Errorf("Failed decoding BTRFS migration header: %w", err)
+ 		}
+ 
++		err = migrationHeader.validate()
++		if err != nil {
++			return err
++		}
++
+ 		d.logger.Debug("Received BTRFS migration meta data header", logger.Ctx{"name": vol.name})
+ 	} else {
+ 		// Populate the migrationHeader subvolumes with root volumes only to support older sources.
+@@ -1536,6 +1541,11 @@ func (d *btrfs) MigrateVolume(vol Volume, conn io.ReadWriteCloser, volSrcArgs *l
+ 			return fmt.Errorf("Failed decoding BTRFS migration header: %w", err)
+ 		}
+ 
++		err = migrationHeader.validate()
++		if err != nil {
++			return err
++		}
++
+ 		d.logger.Debug("Received BTRFS migration meta data header", logger.Ctx{"name": vol.name})
+ 
+ 		volSrcArgs.Snapshots = []string{}

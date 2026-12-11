@@ -1,0 +1,63 @@
+From a74fc0a23d5364f66654ae74e77140686ed35895 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20Graber?= <stgraber@stgraber.org>
+Date: Fri, 24 Jul 2026 11:49:01 -0400
+Subject: [PATCH] incusd/storage: Validate volume name on ISO and backup import
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+This addresses GHSA-67qw-68v3-36h6 (CVE pending)
+
+Signed-off-by: Stéphane Graber <stgraber@stgraber.org>
+Rebased-by: Mathias Gibbens <gibmat@debian.org>
+---
+ cmd/incusd/storage_volumes.go | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/cmd/incusd/storage_volumes.go b/cmd/incusd/storage_volumes.go
+index 54c2e5254..88e8ef0e7 100644
+--- a/cmd/incusd/storage_volumes.go
++++ b/cmd/incusd/storage_volumes.go
+@@ -45,6 +45,7 @@ import (
+ 	"github.com/lxc/incus/v6/shared/revert"
+ 	localtls "github.com/lxc/incus/v6/shared/tls"
+ 	"github.com/lxc/incus/v6/shared/util"
++	"github.com/lxc/incus/v6/shared/validate"
+ )
+ 
+ var storagePoolVolumesCmd = APIEndpoint{
+@@ -2221,6 +2222,12 @@ func createStoragePoolVolumeFromISO(s *state.State, r *http.Request, requestProj
+ 		return response.BadRequest(fmt.Errorf("Missing volume name"))
+ 	}
+ 
++	// Validate the volume name to avoid path traversal when used as a path segment.
++	err := validate.IsAPIName(volName, false)
++	if err != nil {
++		return response.BadRequest(fmt.Errorf("Invalid volume name: %w", err))
++	}
++
+ 	// Create isos directory if needed.
+ 	if !util.PathExists(internalUtil.VarPath("isos")) {
+ 		err := os.MkdirAll(internalUtil.VarPath("isos"), 0o644)
+@@ -2358,6 +2365,19 @@ func createStoragePoolVolumeFromBackup(s *state.State, r *http.Request, requestP
+ 		bInfo.Name = volName
+ 	}
+ 
++	// Validate the volume and snapshot names to avoid path traversal when used as path segments.
++	err = validate.IsAPIName(bInfo.Name, false)
++	if err != nil {
++		return response.BadRequest(fmt.Errorf("Invalid volume name: %w", err))
++	}
++
++	for _, snapName := range bInfo.Snapshots {
++		err = validate.IsAPIName(snapName, false)
++		if err != nil {
++			return response.BadRequest(fmt.Errorf("Invalid snapshot name: %w", err))
++		}
++	}
++
+ 	logger.Debug("Backup file info loaded", logger.Ctx{
+ 		"type":      bInfo.Type,
+ 		"name":      bInfo.Name,
+-- 
+2.47.3

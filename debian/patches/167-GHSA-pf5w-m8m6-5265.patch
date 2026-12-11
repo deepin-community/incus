@@ -1,0 +1,73 @@
+From 9b266b2bc8c7b02d7f7b0e2b5d8a28f18994b0bf Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20Graber?= <stgraber@stgraber.org>
+Date: Tue, 20 Oct 2026 15:19:55 -0400
+Subject: [PATCH] incusd: Fix cross-project disclosure in recursive and
+ all-projects listings
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+This addresses GHSA-pf5w-m8m6-5265 (CVE pending)
+
+Signed-off-by: Stéphane Graber <stgraber@stgraber.org>
+Rebased-by: Mathias Gibbens <gibmat@debian.org>
+---
+ cmd/incusd/profiles.go        | 16 +++++++-
+ cmd/incusd/storage_buckets.go | 74 +++++++++++++++++++++++++++--------
+ 2 files changed, 71 insertions(+), 19 deletions(-)
+
+diff --git a/cmd/incusd/profiles.go b/cmd/incusd/profiles.go
+index bd178ce1d1..597cc90113 100644
+--- a/cmd/incusd/profiles.go
++++ b/cmd/incusd/profiles.go
+@@ -224,7 +224,13 @@ func profilesGet(d *Daemon, r *http.Request) response.Response {
+ 			}
+ 
+ 			for _, profile := range profiles {
+-				if !userHasPermission(auth.ObjectProfile(p.Name, profile.Name)) {
++				// In all-projects mode each profile must be checked against its own project.
++				objectProjectName := p.Name
++				if allProjects {
++					objectProjectName = profile.Project
++				}
++
++				if !userHasPermission(auth.ObjectProfile(objectProjectName, profile.Name)) {
+ 					continue
+ 				}
+ 
+@@ -256,7 +262,13 @@ func profilesGet(d *Daemon, r *http.Request) response.Response {
+ 			}
+ 		} else {
+ 			for _, profile := range profiles {
+-				if !userHasPermission(auth.ObjectProfile(p.Name, profile.Name)) {
++				// In all-projects mode each profile must be checked against its own project.
++				objectProjectName := p.Name
++				if allProjects {
++					objectProjectName = profile.Project
++				}
++
++				if !userHasPermission(auth.ObjectProfile(objectProjectName, profile.Name)) {
+ 					continue
+ 				}
+ 
+diff --git a/cmd/incusd/storage_buckets.go b/cmd/incusd/storage_buckets.go
+index 1259d43d69..7edb1a081d 100644
+--- a/cmd/incusd/storage_buckets.go
++++ b/cmd/incusd/storage_buckets.go
+@@ -251,7 +257,13 @@ func storagePoolBucketsGet(d *Daemon, r *http.Request) response.Response {
+ 			location = bucket.Location
+ 		}
+ 
+-		if !userHasPermission(auth.ObjectStorageBucket(requestProjectName, poolName, bucket.Name, location)) {
++		// In all-projects mode each bucket must be checked against its own project.
++		objectProjectName := requestProjectName
++		if allProjects {
++			objectProjectName = bucket.Project
++		}
++
++		if !userHasPermission(auth.ObjectStorageBucket(objectProjectName, poolName, bucket.Name, location)) {
+ 			continue
+ 		}
+ 
+-- 
+2.47.3

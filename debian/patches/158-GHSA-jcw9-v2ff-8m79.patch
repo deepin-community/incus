@@ -1,0 +1,125 @@
+From 9faee327517ca2df581b65754d7cc86ba3ee47ed Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20Graber?= <stgraber@stgraber.org>
+Date: Tue, 20 Oct 2026 15:09:45 -0400
+Subject: [PATCH] incusd: Authorize effective project on resource creation
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+This addresses GHSA-jcw9-v2ff-8m79 (CVE pending)
+
+Signed-off-by: Stéphane Graber <stgraber@stgraber.org>
+Rebased-by: Mathias Gibbens <gibmat@debian.org>
+---
+ cmd/incusd/network_acls.go             |  6 ++++++
+ cmd/incusd/network_zones.go            |  6 ++++++
+ cmd/incusd/networks.go                 |  6 ++++++
+ cmd/incusd/profiles.go                 |  6 ++++++
+ cmd/incusd/storage_buckets.go          | 14 ++++++++++++++
+ cmd/incusd/storage_volumes.go          |  6 ++++++
+ 7 files changed, 62 insertions(+)
+
+diff --git a/cmd/incusd/network_acls.go b/cmd/incusd/network_acls.go
+index 76b098e8c1..69c515a392 100644
+--- a/cmd/incusd/network_acls.go
++++ b/cmd/incusd/network_acls.go
+@@ -300,6 +300,12 @@ func networkACLsPost(d *Daemon, r *http.Request) response.Response {
+ 		return response.SmartError(err)
+ 	}
+ 
++	// Authorize against the project the ACL is actually created in.
++	err = s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectProject(projectName), auth.EntitlementCanCreateNetworkACLs)
++	if err != nil {
++		return response.SmartError(err)
++	}
++
+ 	req := api.NetworkACLsPost{}
+ 
+ 	// Parse the request into a record.
+diff --git a/cmd/incusd/network_zones.go b/cmd/incusd/network_zones.go
+index 4ddfa9145a..31de927a9f 100644
+--- a/cmd/incusd/network_zones.go
++++ b/cmd/incusd/network_zones.go
+@@ -290,6 +290,12 @@ func networkZonesPost(d *Daemon, r *http.Request) response.Response {
+ 		return response.SmartError(err)
+ 	}
+ 
++	// Authorize against the project the zone is actually created in.
++	err = s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectProject(projectName), auth.EntitlementCanCreateNetworkZones)
++	if err != nil {
++		return response.SmartError(err)
++	}
++
+ 	req := api.NetworkZonesPost{}
+ 
+ 	// Parse the request into a record.
+diff --git a/cmd/incusd/networks.go b/cmd/incusd/networks.go
+index 7407639e31..ece7906ac1 100644
+--- a/cmd/incusd/networks.go
++++ b/cmd/incusd/networks.go
+@@ -350,6 +350,12 @@ func networksPost(d *Daemon, r *http.Request) response.Response {
+ 		return response.SmartError(err)
+ 	}
+ 
++	// Authorize against the project the network is actually created in.
++	err = s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectProject(projectName), auth.EntitlementCanCreateNetworks)
++	if err != nil {
++		return response.SmartError(err)
++	}
++
+ 	networkCreateLock.Lock()
+ 	defer networkCreateLock.Unlock()
+ 
+diff --git a/cmd/incusd/profiles.go b/cmd/incusd/profiles.go
+index bd178ce1d1..793253a167 100644
+--- a/cmd/incusd/profiles.go
++++ b/cmd/incusd/profiles.go
+@@ -334,6 +334,12 @@ func profilesPost(d *Daemon, r *http.Request) response.Response {
+ 		return response.SmartError(err)
+ 	}
+ 
++	// Authorize against the project the profile is actually created in.
++	err = s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectProject(p.Name), auth.EntitlementCanCreateProfiles)
++	if err != nil {
++		return response.SmartError(err)
++	}
++
+ 	req := api.ProfilesPost{}
+ 	err = json.NewDecoder(r.Body).Decode(&req)
+ 	if err != nil {
+diff --git a/cmd/incusd/storage_buckets.go b/cmd/incusd/storage_buckets.go
+index 1259d43d69..10d8729561 100644
+--- a/cmd/incusd/storage_buckets.go
++++ b/cmd/incusd/storage_buckets.go
+@@ -436,6 +436,12 @@ func storagePoolBucketsPost(d *Daemon, r *http.Request) response.Response {
+ 		return response.SmartError(err)
+ 	}
+ 
++	// Authorize against the project the bucket is actually created in.
++	err = s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectProject(bucketProjectName), auth.EntitlementCanCreateStorageBuckets)
++	if err != nil {
++		return response.SmartError(err)
++	}
++
+ 	poolName, err := url.PathUnescape(mux.Vars(r)["poolName"])
+ 	if err != nil {
+ 		return response.SmartError(err)
+diff --git a/cmd/incusd/storage_volumes.go b/cmd/incusd/storage_volumes.go
+index 54c2e5254b..2a385a142b 100644
+--- a/cmd/incusd/storage_volumes.go
++++ b/cmd/incusd/storage_volumes.go
+@@ -636,6 +636,12 @@ func storagePoolVolumesPost(d *Daemon, r *http.Request) response.Response {
+ 		return response.SmartError(err)
+ 	}
+ 
++	// Authorize against the project the volume is actually created in.
++	err = s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectProject(projectName), auth.EntitlementCanCreateStorageVolumes)
++	if err != nil {
++		return response.SmartError(err)
++	}
++
+ 	resp := forwardedResponseIfTargetIsRemote(s, r)
+ 	if resp != nil {
+ 		return resp
+-- 
+2.47.3

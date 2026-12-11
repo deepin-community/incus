@@ -1,0 +1,286 @@
+From 23066254f5dcc16b9e9022e938142ba512098858 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20Graber?= <stgraber@stgraber.org>
+Date: Fri, 24 Jul 2026 12:20:05 -0400
+Subject: [PATCH 14/17] incusd/instance: Fix NVIDIA require.cuda and
+ require.driver handling
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The condition was inverted, so a configured value was silently dropped
+while an empty value wrote an empty environment variable. Only write the
+variable when a value is set.
+
+Signed-off-by: Stéphane Graber <stgraber@stgraber.org>
+Rebased-by: Mathias Gibbens <gibmat@debian.org>
+---
+ internal/server/instance/drivers/driver_lxc.go | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/internal/server/instance/drivers/driver_lxc.go b/internal/server/instance/drivers/driver_lxc.go
+index 8b26df30d70..5e8ac77954c 100644
+--- a/internal/server/instance/drivers/driver_lxc.go
++++ b/internal/server/instance/drivers/driver_lxc.go
+@@ -1108,7 +1108,7 @@ func (d *lxc) initLXC(config bool) (*liblxc.Container, error) {
+ 		}
+ 
+ 		nvidiaRequireCuda := d.expandedConfig["nvidia.require.cuda"]
+-		if nvidiaRequireCuda == "" {
++		if nvidiaRequireCuda != "" {
+ 			err = lxcSetConfigItem(cc, "lxc.environment", fmt.Sprintf("NVIDIA_REQUIRE_CUDA=%s", nvidiaRequireCuda))
+ 			if err != nil {
+ 				return nil, err
+@@ -1116,7 +1116,7 @@ func (d *lxc) initLXC(config bool) (*liblxc.Container, error) {
+ 		}
+ 
+ 		nvidiaRequireDriver := d.expandedConfig["nvidia.require.driver"]
+-		if nvidiaRequireDriver == "" {
++		if nvidiaRequireDriver != "" {
+ 			err = lxcSetConfigItem(cc, "lxc.environment", fmt.Sprintf("NVIDIA_REQUIRE_DRIVER=%s", nvidiaRequireDriver))
+ 			if err != nil {
+ 				return nil, err
+
+From b76f970a63b12a0e711af2dc529b558aa7865555 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20Graber?= <stgraber@stgraber.org>
+Date: Fri, 24 Jul 2026 15:47:06 -0400
+Subject: [PATCH 15/17] incusd/instance: Confine exec-output access to its
+ directory
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Serve, list and delete exec output files through an os.OpenRoot handle so
+a symlink in the exec-output directory can't be followed outside of it.
+
+Signed-off-by: Stéphane Graber <stgraber@stgraber.org>
+Rebased-by: Mathias Gibbens <gibmat@debian.org>
+---
+ cmd/incusd/instance_logs.go | 54 +++++++++++++++++++++++++++++++++----
+ 1 file changed, 49 insertions(+), 5 deletions(-)
+
+diff --git a/cmd/incusd/instance_logs.go b/cmd/incusd/instance_logs.go
+index 6f8c54b9607..1d49dbddbda 100644
+--- a/cmd/incusd/instance_logs.go
++++ b/cmd/incusd/instance_logs.go
+@@ -1,7 +1,9 @@
+ package main
+ 
+ import (
++	"errors"
+ 	"fmt"
++	"io/fs"
+ 	"net/http"
+ 	"net/url"
+ 	"os"
+@@ -439,8 +440,16 @@ func instanceExecOutputsGet(d *Daemon, r *http.Request) response.Response {
+ 
+ 	defer func() { _ = pool.UnmountInstance(inst, nil) }()
+ 
++	// Confine access to the exec output directory to avoid following symlinks.
++	root, err := os.OpenRoot(inst.ExecOutputPath())
++	if err != nil {
++		return response.SmartError(err)
++	}
++
++	defer func() { _ = root.Close() }()
++
+ 	// Read exec record-output files
+-	dents, err := os.ReadDir(inst.ExecOutputPath())
++	dents, err := fs.ReadDir(root.FS(), ".")
+ 	if err != nil {
+ 		return response.SmartError(err)
+ 	}
+@@ -554,13 +563,40 @@ func instanceExecOutputGet(d *Daemon, r *http.Request) response.Response {
+ 	}
+ 
+ 	revert.Add(func() { _ = pool.UnmountInstance(inst, nil) })
++
++	// Confine access to the exec output directory to avoid following symlinks.
++	root, err := os.OpenRoot(inst.ExecOutputPath())
++	if err != nil {
++		return response.SmartError(err)
++	}
++
++	revert.Add(func() { _ = root.Close() })
++
++	f, err := root.Open(file)
++	if err != nil {
++		if errors.Is(err, os.ErrNotExist) {
++			return response.NotFound(fmt.Errorf("Exec record-output file %q not found", file))
++		}
++
++		return response.SmartError(err)
++	}
++
++	revert.Add(func() { _ = f.Close() })
++
++	fi, err := f.Stat()
++	if err != nil {
++		return response.SmartError(err)
++	}
++
+ 	cleanup := revert.Clone()
+ 	revert.Success()
+ 
+ 	ent := response.FileResponseEntry{
+-		Path:     filepath.Join(inst.ExecOutputPath(), file),
+-		Filename: file,
+-		Cleanup:  cleanup.Fail,
++		File:         f,
++		FileSize:     fi.Size(),
++		FileModified: fi.ModTime(),
++		Filename:     file,
++		Cleanup:      cleanup.Fail,
+ 	}
+ 
+ 	s.Events.SendLifecycle(projectName, lifecycle.InstanceLogRetrieved.Event(file, inst, request.CreateRequestor(r), nil))
+@@ -657,7 +693,15 @@ func instanceExecOutputDelete(d *Daemon, r *http.Request) response.Response {
+ 
+ 	defer func() { _ = pool.UnmountInstance(inst, nil) }()
+ 
+-	err = os.Remove(filepath.Join(inst.ExecOutputPath(), file))
++	// Confine access to the exec output directory to avoid following symlinks.
++	root, err := os.OpenRoot(inst.ExecOutputPath())
++	if err != nil {
++		return response.SmartError(err)
++	}
++
++	defer func() { _ = root.Close() }()
++
++	err = root.Remove(file)
+ 	if err != nil {
+ 		return response.SmartError(err)
+ 	}
+
+From 8e2eab60d8f62f7aaeb252b4b68537b808c28d0f Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20Graber?= <stgraber@stgraber.org>
+Date: Fri, 24 Jul 2026 15:48:47 -0400
+Subject: [PATCH 16/17] incusd: Fail closed on unknown authorization project
+ expansion
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The project expansion used for authorization silently returned the
+requested project for any object type without an explicit branch, so a
+new project-scoped API missing from the switch would bypass project
+confinement. Handle every object type explicitly and error out otherwise.
+
+Signed-off-by: Stéphane Graber <stgraber@stgraber.org>
+Rebased-by: Mathias Gibbens <gibmat@debian.org>
+---
+ cmd/incusd/daemon.go | 24 ++++++++++++++++++------
+ 1 file changed, 18 insertions(+), 6 deletions(-)
+
+diff --git a/cmd/incusd/daemon.go b/cmd/incusd/daemon.go
+index 09c3c258e0f..a6f6e11b19f 100644
+--- a/cmd/incusd/daemon.go
++++ b/cmd/incusd/daemon.go
+@@ -326,12 +326,18 @@ func allowPermission(objectType auth.ObjectType, entitlement auth.Entitlement, m
+ 		}
+ 
+ 		// Expansion function to deal with project inheritance.
++		var expandProjectErr error
+ 		expandProject := func(projectName string) string {
+ 			// Object types that aren't part of projects.
+ 			if slices.Contains([]auth.ObjectType{auth.ObjectTypeUser, auth.ObjectTypeServer, auth.ObjectTypeCertificate, auth.ObjectTypeStoragePool, auth.ObjectTypeNetworkIntegration}, objectType) {
+ 				return projectName
+ 			}
+ 
++			// Object types that are always addressed in the requested project.
++			if slices.Contains([]auth.ObjectType{auth.ObjectTypeProject, auth.ObjectTypeInstance}, objectType) {
++				return projectName
++			}
++
+ 			// Load the project.
+ 			var p *api.Project
+ 			err := d.db.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+@@ -329,24 +335,26 @@ func allowPermission(objectType auth.ObjectType, entitlement auth.Entitlement, m
+ 			}
+ 
+ 			if objectType == auth.ObjectTypeProfile {
+-				projectName = project.ProfileProjectFromRecord(p)
++				return project.ProfileProjectFromRecord(p)
+ 			} else if objectType == auth.ObjectTypeStorageBucket {
+-				projectName = project.StorageBucketProjectFromRecord(p)
++				return project.StorageBucketProjectFromRecord(p)
+ 			} else if objectType == auth.ObjectTypeStorageVolume {
+ 				dbVolType, err := storagePools.VolumeTypeNameToDBType(muxVars[1])
+ 				if err != nil {
+ 					return projectName
+ 				}
+ 
+-				projectName = project.StorageVolumeProjectFromRecord(p, dbVolType)
++				return project.StorageVolumeProjectFromRecord(p, dbVolType)
+ 			} else if objectType == auth.ObjectTypeNetworkZone {
+-				projectName = project.NetworkZoneProjectFromRecord(p)
++				return project.NetworkZoneProjectFromRecord(p)
+ 			} else if slices.Contains([]auth.ObjectType{auth.ObjectTypeImage, auth.ObjectTypeImageAlias}, objectType) {
+-				projectName = project.ImageProjectFromRecord(p)
++				return project.ImageProjectFromRecord(p)
+ 			} else if slices.Contains([]auth.ObjectType{auth.ObjectTypeNetwork, auth.ObjectTypeNetworkACL}, objectType) {
+-				projectName = project.NetworkProjectFromRecord(p)
++				return project.NetworkProjectFromRecord(p)
+ 			}
+ 
++			// Fail closed rather than defaulting to the requested project, which could bypass confinement.
++			expandProjectErr = fmt.Errorf("No project expansion defined for object type %q", objectType)
+ 			return projectName
+ 		}
+ 
+@@ -450,6 +458,10 @@ func allowPermission(objectType auth.ObjectType, entitlement auth.Entitlement, m
+ 			return response.InternalError(fmt.Errorf("Failed to create authentication object: %w", err))
+ 		}
+ 
++		if expandProjectErr != nil {
++			return response.InternalError(fmt.Errorf("Failed to expand project for authorization: %w", expandProjectErr))
++		}
++
+ 		s := d.State()
+ 
+ 		// Validate whether the user has the needed permission
+
+From 154089f398534cbcbc2ba62ced1e9ce4245be059 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20Graber?= <stgraber@stgraber.org>
+Date: Tue, 28 Jul 2026 12:31:15 -0400
+Subject: [PATCH 17/17] incusd/instance/qemu: Use os.Root for template output
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Matches the LXC driver, the existing checks already prevent escaping.
+
+Signed-off-by: Stéphane Graber <stgraber@stgraber.org>
+Rebased-by: Mathias Gibbens <gibmat@debian.org>
+---
+ internal/server/instance/drivers/driver_qemu.go | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/internal/server/instance/drivers/driver_qemu.go b/internal/server/instance/drivers/driver_qemu.go
+index 3e3a53e1ff8..319c1c7d727 100644
+--- a/internal/server/instance/drivers/driver_qemu.go
++++ b/internal/server/instance/drivers/driver_qemu.go
+@@ -3777,6 +3777,14 @@ func (d *qemu) templateApplyNow(trigger instance.TemplateTrigger, path string) e
+ 		instanceMeta["ephemeral"] = "false"
+ 	}
+ 
++	// Open the output directory as an os.Root so all template writes stay confined to it.
++	outputRoot, err := os.OpenRoot(path)
++	if err != nil {
++		return fmt.Errorf("Failed to open template output path: %w", err)
++	}
++
++	defer func() { _ = outputRoot.Close() }()
++
+ 	// Go through the templates.
+ 	for tplPath, tpl := range metadata.Templates {
+ 		err = func(tplPath string, tpl *api.ImageMetadataTemplate) error {
+@@ -3813,7 +3821,7 @@ func (d *qemu) templateApplyNow(trigger instance.TemplateTrigger, path string) e
+ 			}
+ 
+ 			// Create the file itself.
+-			w, err = os.Create(filepath.Join(path, fmt.Sprintf("%s.out", tpl.Template)))
++			w, err = outputRoot.Create(fmt.Sprintf("%s.out", tpl.Template))
+ 			if err != nil {
+ 				return err
+ 			}

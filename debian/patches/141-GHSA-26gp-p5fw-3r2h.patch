@@ -1,0 +1,42 @@
+From 17b94377b1f7e9ee07c762f98fbd126f98410a58 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20Graber?= <stgraber@stgraber.org>
+Date: Fri, 24 Jul 2026 11:50:44 -0400
+Subject: [PATCH] incusd/instances: Validate instance name on backup import
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+This addresses GHSA-26gp-p5fw-3r2h (CVE pending)
+
+Signed-off-by: Stéphane Graber <stgraber@stgraber.org>
+Rebased-by: Mathias Gibbens <gibmat@debian.org>
+---
+ cmd/incusd/instances_post.go | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/cmd/incusd/instances_post.go b/cmd/incusd/instances_post.go
+index 945946225..5379e9329 100644
+--- a/cmd/incusd/instances_post.go
++++ b/cmd/incusd/instances_post.go
+@@ -732,6 +732,19 @@ func createFromBackup(s *state.State, r *http.Request, projectName string, data
+ 		bInfo.Name = instanceName
+ 	}
+ 
++	// Validate the instance and snapshot names to avoid path traversal when used as path segments.
++	err = instance.ValidName(bInfo.Name, false)
++	if err != nil {
++		return response.BadRequest(err)
++	}
++
++	for _, snapName := range bInfo.Snapshots {
++		err = instance.ValidName(bInfo.Name+internalInstance.SnapshotDelimiter+snapName, true)
++		if err != nil {
++			return response.BadRequest(err)
++		}
++	}
++
+ 	logger.Debug("Backup file info loaded", logger.Ctx{
+ 		"type":      bInfo.Type,
+ 		"name":      bInfo.Name,
+-- 
+2.47.3

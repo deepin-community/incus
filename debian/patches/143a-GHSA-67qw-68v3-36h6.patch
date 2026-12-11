@@ -1,0 +1,80 @@
+From 3ae603a22d886b1d5d04a265fff791ac797e4edf Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20Graber?= <stgraber@stgraber.org>
+Date: Fri, 8 Aug 2025 01:21:46 -0400
+Subject: [PATCH] shared/validate: Implement IsAPIName
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Signed-off-by: Stéphane Graber <stgraber@stgraber.org>
+Rebased-by: Mathias Gibbens <gibmat@debian.org>
+---
+ shared/validate/validate.go | 37 +++++++++++++++++++++++++++++++++----
+ 1 file changed, 33 insertions(+), 4 deletions(-)
+
+diff --git a/shared/validate/validate.go b/shared/validate/validate.go
+index 63f4fbfe9..759146770 100644
+--- a/shared/validate/validate.go
++++ b/shared/validate/validate.go
+@@ -2,6 +2,7 @@ package validate
+ 
+ import (
+ 	"bytes"
++	"errors"
+ 	"fmt"
+ 	"net"
+ 	"net/url"
+@@ -12,6 +13,7 @@ import (
+ 	"strconv"
+ 	"strings"
+ 	"time"
++	"unicode"
+ 
+ 	"github.com/google/uuid"
+ 	"github.com/kballard/go-shellquote"
+@@ -548,6 +550,45 @@ func IsURLSegmentSafe(value string) error {
+ 	return nil
+ }
+ 
++// IsAPIName checks whether the provided value is a suitable name for an API object.
++func IsAPIName(value string, allowSlashes bool) error {
++	// Limit length to 64 characters.
++	if len(value) > 64 {
++		return errors.New("Maximum name length is 64 characters")
++	}
++
++	// Check for unicode characters.
++	for _, r := range value {
++		if unicode.IsSpace(r) {
++			return errors.New("Name cannot contain white space")
++		}
++	}
++
++	// Check for special URL characters.
++	reservedChars := []string{"?", "&", "+", "\"", "'", "`", "*"}
++	if !allowSlashes {
++		reservedChars = append(reservedChars, "/")
++	}
++
++	for _, char := range reservedChars {
++		if strings.Contains(value, char) {
++			return fmt.Errorf("Name contains invalid character %q", char)
++		}
++	}
++
++	// Check beginning and end.
++	match, err := regexp.MatchString(`^[a-zA-Z0-9]+.*[a-zA-Z0-9]+$`, value)
++	if err != nil {
++		return err
++	}
++
++	if !match {
++		return errors.New("Names must start and end with an alphanumeric character")
++	}
++
++	return nil
++}
++
+ // IsUUID validates whether a value is a UUID.
+ func IsUUID(value string) error {
+ 	_, err := uuid.Parse(value)

@@ -1,0 +1,56 @@
+From 747213df51b3015cf0eb712dde9f112df12dddfb Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20Graber?= <stgraber@stgraber.org>
+Date: Mon, 7 Sep 2026 11:53:16 -0400
+Subject: [PATCH] incusd/rsync: Only transfer xattrs settable without
+ CAP_SYS_ADMIN
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Restrict xattrs to user.* and security.capability on the receiver so
+rsync doesn't fail on trusted.* or other security.* xattrs, which the
+AppArmor profile rightly prevents it from setting.
+
+Closes #3963
+
+Signed-off-by: Stéphane Graber <stgraber@stgraber.org>
+Rebased-by: Tim Small <tim@seoss.co.uk>
+---
+ internal/rsync/rsync.go | 14 ++++++++++++--
+ 1 file changed, 12 insertions(+), 2 deletions(-)
+
+--- a/internal/rsync/rsync.go
++++ b/internal/rsync/rsync.go
+@@ -21,6 +21,14 @@
+ 	"github.com/lxc/incus/v6/shared/subprocess"
+ )
+ 
++// xattrFilterArgs restricts rsync to xattrs that can be set without CAP_SYS_ADMIN.
++// It is enforced by the receiver regardless of what the sender provides.
++var xattrFilterArgs = []string{
++	"--filter=+x user.*",
++	"--filter=+x security.capability",
++	"--filter=-x *",
++}
++
+ // Debug controls additional debugging in rsync output.
+ var Debug bool
+ 
+@@ -88,7 +96,7 @@
+ 	if xattrs {
+ 		args = append(args, "--xattrs")
+ 		if AtLeast("3.1.3") {
+-			args = append(args, "--filter=-x security.selinux")
++			args = append(args, xattrFilterArgs...)
+ 		}
+ 	}
+ 
+@@ -424,7 +432,7 @@
+ 	if slices.Contains(features, "xattrs") {
+ 		args = append(args, "--xattrs")
+ 		if AtLeast("3.1.3") {
+-			args = append(args, "--filter=-x security.selinux")
++			args = append(args, xattrFilterArgs...)
+ 		}
+ 	}
+ 
